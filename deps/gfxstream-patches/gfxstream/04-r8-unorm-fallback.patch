@@ -1,0 +1,219 @@
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index c6e6a95c5..0d85eafcc 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -2601,7 +2601,7 @@ void FrameBuffer::Impl::readColorBufferDeprecated(HandleType colorbuffer, int x,
+         return;
+     }
+     auto format = *formatOpt;
+-    readColorBuffer(colorbuffer, x, y, width, height, format, pixels);
++    readColorBuffer(colorbuffer, x, y, width, height, format, pixels, pixelsSize);
+ }
+ 
+ void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
+diff --git a/host/render_control.cpp b/host/render_control.cpp
+index 4344bbd12..c33553173 100644
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -1031,7 +1031,8 @@ static int rcUpdateColorBufferDMA(uint32_t colorBuffer,
+ {
+     FrameBuffer* fb = FrameBuffer::getFB();
+ 
+-    if (!fb) {
++    if (!fb || ((format == GL_R8 || format == GL_RED || format == GL_LUMINANCE) &&
++                (!pixels || width <= 0 || height <= 0 || uint64_t(width) * height > pixels_size))) {
+         GRSYNC_DPRINT("unlock gralloc cb lock");
+         sGrallocSync()->unlockColorBufferPrepare();
+         return -1;
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index 8f081c92e..e00caade5 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -597,6 +597,13 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
+     }
+     auto format = *formatOpt;
+ 
++    // The backend transfers the full image even for a partial iov request.
++    if (format == GfxstreamFormat::R8_UNORM &&
++        uint64_t(mCreateArgs->width) * mCreateArgs->height > mLinear.size()) {
++        GFXSTREAM_ERROR("Short R8 linear buffer for resource %u", mId);
++        return -EINVAL;
++    }
++
+     // We always xfer the whole thing again from GL
+     // since it's fiddly to calc / copy-out subregions
+     if (IsYuvFormat(format)) {
+@@ -606,7 +613,7 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
+     } else {
+         FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
+                                               mCreateArgs->height, format,
+-                                              mLinear.data());
++                                              mLinear.data(), mLinear.size());
+     }
+ 
+     return 0;
+@@ -630,6 +637,13 @@ int VirtioGpuResource::WriteToColorBufferFromLinear(uint64_t offset, stream_rend
+     }
+     auto format = *formatOpt;
+ 
++    // The backend transfers the full image even for a partial iov request.
++    if (format == GfxstreamFormat::R8_UNORM &&
++        uint64_t(mCreateArgs->width) * mCreateArgs->height > mLinear.size()) {
++        GFXSTREAM_ERROR("Short R8 linear buffer for resource %u", mId);
++        return -EINVAL;
++    }
++
+     // We always xfer the whole thing again to GL
+     // since it's fiddly to calc / copy-out subregions
+     FrameBuffer::getFB()->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 4ae8d836a..843fff03d 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2805,6 +2805,23 @@ VkEmulation::GetInternalFormatLocked(GfxstreamFormat format) {
+         return GfxstreamFormat::R8G8B8A8_UNORM;
+     }
+ 
++    if (format == GfxstreamFormat::R8_UNORM) {
++        // R8_UNORM color buffers are rejected by some drivers. On Mali-G615
++        // every vkGetPhysicalDeviceImageFormatProperties2 query for R8_UNORM
++        // fails (most likely DMA-BUF export is not offered for single-channel
++        // formats), so generateColorBufferVkImageCreateInfoLocked() returns null
++        // and the ColorBuffer creation ends in GFXSTREAM_FATAL. Fall back to
++        // RGBA8 only when the driver does not offer R8_UNORM at all; drivers
++        // that support it keep the native format. The guest data is still R8
++        // and updateColorBufferFromBytesLocked() expands it to (R, 0, 0, 255),
++        // which samples exactly like R8_UNORM.
++        // Note: updateColorBufferFromBytesLocked() performs channel conversion for this case.
++        if (!mImageSupportInfo.GetSupportedInfo(VK_FORMAT_R8_UNORM)) {
++            return GfxstreamFormat::R8G8B8A8_UNORM;
++        }
++        return format;
++    }
++
+     if (format == GfxstreamFormat::R4G4B4A4_UNORM) {
+         // TODO: add R4G4B4A4 support to lavapipe, and check support programmatically
+         const bool lavapipe =
+@@ -3209,6 +3226,10 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector
+         return false;
+     }
+ 
++    if (colorBufferInfo->format == GfxstreamFormat::R8_UNORM &&
++        colorBufferInfo->internalFormat == GfxstreamFormat::R8G8B8A8_UNORM) {
++        bytesNeeded /= 4;
++    }
+     bytes->resize(bytesNeeded);
+ 
+     result = readColorBufferToBytesLocked(
+@@ -3266,6 +3287,18 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+         return false;
+     }
+ 
++    const bool packR8 = colorBufferInfo->format == GfxstreamFormat::R8_UNORM &&
++        colorBufferInfo->internalFormat == GfxstreamFormat::R8G8B8A8_UNORM;
++    const uint64_t pixelCount = uint64_t(w) * h;
++    if (packR8) {
++        if (!outPixels || !pixelCount || pixelCount > outPixelsSize ||
++            bufferCopySize > mStaging.mAllocationSize || bufferCopySize % 4 ||
++            bufferCopySize / 4 != pixelCount) {
++            GFXSTREAM_ERROR("Invalid R8 readback size for ColorBuffer:%u", colorBufferHandle);
++            return false;
++        }
++    }
++
+     // Avoid transitioning from VK_IMAGE_LAYOUT_UNDEFINED. Unfortunetly, Android does not
+     // yet have a mechanism for sharing the expected VkImageLayout. However, the Vulkan
+     // spec's image layout transition sections says "If the old layout is
+@@ -3400,6 +3433,13 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+         VK_CHECK(vk->vkInvalidateMappedMemoryRanges(mDevice, 1, &toInvalidate));
+     }
+ 
++    if (packR8) {
++        const auto* src = static_cast<const uint8_t*>(mStaging.mMappedPtr);
++        auto* dst = static_cast<uint8_t*>(outPixels);
++        for (size_t i = 0; i < pixelCount; ++i) dst[i] = src[4 * i];
++        return true;
++    }
++
+     if (bufferCopySize > outPixelsSize) {
+         GFXSTREAM_ERROR(
+             "Invalid buffer size for readColorBufferToBytes operation."
+@@ -3590,6 +3630,9 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+         return false;
+     }
+ 
++    if (sourceCbInfo->format == GfxstreamFormat::R8_UNORM &&
++        (!outPixels || pixelsWidth <= 0 || pixelsHeight <= 0 ||
++         uint64_t(pixelsWidth) * pixelsHeight > mStaging.mAllocationSize / 4)) return false;
+     // Check if we need to stage to GPU
+     const int outBpp = (pixelsFormat == GfxstreamFormat::R8G8B8_UNORM) ? 3 : 4;
+     const uint64_t outPixelsSize = outBpp * pixelsWidth * pixelsHeight;
+@@ -3599,14 +3642,16 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+     const uint64_t readbackPixelsSize = readbackBpp * readbackWidth * readbackHeight;
+ 
+     // Check simple readback case - no rotation, no resize, same format - don't submit
+-    if (readbackBpp == outBpp && pixelsRotation == GFXSTREAM_ROTATION_0 && readbackPixelsSize == outPixelsSize) {
++    // Raw R8 reads return packed bytes. Scaled output needs the compositor for RGB(A).
++    const bool r8Source = sourceCbInfo->format == GfxstreamFormat::R8_UNORM;
++    if (!r8Source && readbackBpp == outBpp && pixelsRotation == GFXSTREAM_ROTATION_0 && readbackPixelsSize == outPixelsSize) {
+         // Simple 1-1 readback case
+         return readColorBufferToBytesLocked(colorBufferHandle, 0, 0, pixelsWidth, pixelsHeight,
+                                             outPixels, outPixelsSize);
+     }
+ 
+     // Check whether we need to resize or perform color transform
+-    bool submitToGpu = (readbackWidth != pixelsWidth || readbackHeight != pixelsHeight) ||
++    bool submitToGpu = r8Source || (readbackWidth != pixelsWidth || readbackHeight != pixelsHeight) ||
+                        colorTransform.has_value();
+     if (!submitToGpu) {
+         // We perform simple format conversion.
+@@ -3832,6 +3877,8 @@ bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle,
+         return false;
+     }
+ 
++    if (bytes.empty() && colorBufferInfo->format == GfxstreamFormat::R8_UNORM &&
++        colorBufferInfo->internalFormat == GfxstreamFormat::R8G8B8A8_UNORM) return false;
+     return updateColorBufferFromBytesLocked(
+         colorBufferHandle, 0, 0, colorBufferInfo->imageCreateInfoShallow.extent.width,
+         colorBufferInfo->imageCreateInfoShallow.extent.height, bytes.data(), bytes.size());
+@@ -3855,6 +3902,20 @@ static void convertRgbToRgbaPixels(void* dst, const void* src, uint32_t w, uint3
+     }
+ }
+ 
++// Expand single-channel R8 pixels to RGBA8. Stored little-endian the uint32
++// 0xff000000 | r is bytes [r, 0, 0, 0xff], i.e. (R, 0, 0, 1), which is
++// exactly what sampling VK_FORMAT_R8_UNORM returns, so shaders and the
++// compositor see the same values as with a native R8 image.
++static void convertR8ToRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h) {
++    const size_t pixelCount = size_t(w) * h;
++    const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(src);
++    uint32_t* dstPixels = reinterpret_cast<uint32_t*>(dst);
++    for (size_t i = 0; i < pixelCount; ++i) {
++        const uint8_t r = *(srcBytes++);
++        *(dstPixels++) = 0xff000000 | r;
++    }
++}
++
+ static void convertRgba4ToBGRA4Pixels(void* dst, const void* src, uint32_t w, uint32_t h) {
+     const size_t pixelCount = w * h;
+     const uint16_t* srcPixels = reinterpret_cast<const uint16_t*>(src);
+@@ -3936,6 +3997,19 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
+                 return false;
+             }
+             convertRgbToRgbaPixels(stagingBufferPtr, pixels, w, h);
++        } else if (colorBufferInfo->format == GfxstreamFormat::R8_UNORM &&
++                   colorBufferInfo->internalFormat == GfxstreamFormat::R8G8B8A8_UNORM) {
++            const size_t expectedInputSize = dstBufferSize / 4;
++            if (!pixels || !expectedInputSize || dstBufferSize % 4 ||
++                expectedInputSize != uint64_t(w) * h) return false;
++            if (inputPixelsSize != 0 && inputPixelsSize != expectedInputSize) {
++                GFXSTREAM_ERROR(
++                    "Unexpected contents size when trying to update ColorBuffer:%d, "
++                    "provided:%zu expected:%zu",
++                    colorBufferHandle, inputPixelsSize, expectedInputSize);
++                return false;
++            }
++            convertR8ToRgbaPixels(stagingBufferPtr, pixels, w, h);
+         } else {
+             const std::string formatString = ToString(colorBufferInfo->format);
+             const std::string internalFormatString = ToString(colorBufferInfo->internalFormat);
